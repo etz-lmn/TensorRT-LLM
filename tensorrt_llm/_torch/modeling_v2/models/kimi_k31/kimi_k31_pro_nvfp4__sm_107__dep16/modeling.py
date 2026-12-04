@@ -5072,6 +5072,7 @@ class ModelingV2KimiK31ProNvfp4Sm107Dep16(
 
     # The family KDA metadata class the executor builds.
     mamba_metadata_cls = RubinKdaMetadata
+    EPLB_MODES = frozenset({"adaptive"})
 
     def __init__(self, model_config: ModelConfig) -> None:
         _check_build(model_config)
