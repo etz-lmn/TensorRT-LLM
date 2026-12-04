@@ -85,6 +85,7 @@ def rubin_megamoe_workspace(
     *,
     rungs: Sequence[int] = SM107_RUNGS,
     pusher_ctas: int | None = None,
+    adaptive_route_experts: int = 0,
 ) -> MegaMoeWorkspace:
     """MegaMoE's buffers for every bucket of the ladder, rendezvoused over ``group``.
 
@@ -108,6 +109,7 @@ def rubin_megamoe_workspace(
         situ=SITU,
         rungs=rungs,
         pusher_ctas=pusher_ctas,
+        adaptive_route_experts=adaptive_route_experts,
     )
 
 
@@ -204,6 +206,7 @@ class RubinMegamoe(OpWrapper):
         ws: MegaMoeWorkspace,
         chunk_max_tokens: int,
         num_tokens: int,
+        adaptive_kwargs: dict | None = None,
     ) -> torch.Tensor:
         return _launch(
             ws,
@@ -214,6 +217,7 @@ class RubinMegamoe(OpWrapper):
             (fc1_w, fc1_s, fc2_w, fc2_s, fc31_alpha, fc2_alpha, fc1_norm_const),
             chunk_max_tokens,
             num_tokens,
+            adaptive_kwargs,
         )
 
     def reference(

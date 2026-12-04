@@ -162,6 +162,12 @@ from ..ops.vision.moonvit_rope_2d import (
 from . import weights as _weights
 from .ops.activation.rubin_situ_and_mul_mxfp8 import rubin_situ_and_mul_mxfp8
 from .ops.attention.rubin_mla_ctx_q_fp8 import rubin_mla_ctx_q_fp8
+from .adaptive_eplb_bridge import (
+    adaptive_in_dispatch_kwargs,
+    build_perfect_router_tables,
+    map_routes_fallback,
+    register_adaptive_eplb_layers,
+)
 from .ops.moe.rubin_megamoe import (
     megamoe_bucket,
     megamoe_ep_group,
@@ -702,6 +708,7 @@ class _Rt(NamedTuple):
     # generation: SMs the shared experts' gate_up GEMM keeps out of its grid beside MegaMoE's token
     # exchange on graph steps (``_shared_gate_up_reserve``; 0: its full grid)
     shared_gate_up_reserve: int = 0
+    perfect_router: Any = None
 
 
 class _KdaW(NamedTuple):
@@ -788,10 +795,11 @@ class _MoeW(NamedTuple):
     fc2_alpha: torch.Tensor  # [E] FP32: FC2's
     fc1_norm_const: torch.Tensor  # [E] FP32: MegaMoE's FC2 input scale per expert
     expert_offset: int  # derived: the first expert of this rank's window
+    layer_lb: Any = None  # derived: AdaptiveMoeLayerLoadBalancer handle when enabled
 
 
 # The _MoeW fields that read a parameter (the rest are derived).
-_MOE_PARAMS = tuple(f for f in _MoeW._fields if f != "expert_offset")
+_MOE_PARAMS = tuple(f for f in _MoeW._fields if f not in ("expert_offset", "layer_lb"))
 
 
 class _DenseW(NamedTuple):
@@ -970,7 +978,8 @@ def _build_step_args(
     """
     num_tokens = int(md.num_tokens)
     counts = tuple(int(n) for n in md.all_rank_num_tokens)
-    assert len(counts) == _WORLD_SIZE and num_tokens <= max(counts), (num_tokens, counts)
+    admitted = (16, 32) if os.environ.get("R10_ENABLE_DEP32") == "1" else (_WORLD_SIZE,)
+    assert len(counts) in admitted and num_tokens <= max(counts), (num_tokens, counts)
     num_contexts = 0 if decode else md.num_contexts
     num_ctx_tokens = 0 if decode else md.num_ctx_tokens
     num_generations = md.num_generations
@@ -1053,6 +1062,7 @@ def _layer_views(core: Any) -> tuple[_LayerW, ...]:
             moe = _MoeW(
                 **{f: p(f"moe_{f}") for f in _MOE_PARAMS},
                 expert_offset=d.expert_offset,
+                layer_lb=getattr(core, "_eplb_handles", {}).get(i),
             )
         dense = (
             _DenseW(**{f: p(f"dense_{f}") for f in _DenseW._fields}) if i in dense_layers else None
@@ -1385,6 +1395,10 @@ def _build_runtime(core: Any) -> _Rt:
     cfg = core.model_config
     megamoe = a2a = None
     shared_gate_up_reserve = 0
+    has_adaptive = bool(getattr(core, "_eplb_handles", None)) and any(
+        getattr(b, "layer_load_balancer", None) is not None
+        for b in (getattr(core, "moe_eplb_backends", None) or ())
+    )
     if c["moe_backend"] == "megamoe_cutedsl":
         # MegaMoE's buffers over the EP group (collective): rows per rank of a step up to
         # max_num_tokens; a step splits into chunks of moe_max_num_tokens, at least every rank's
@@ -1394,15 +1408,24 @@ def _build_runtime(core: Any) -> _Rt:
             megamoe_ep_group(cfg.mapping),
             d.moe_ep_rank,
             d.moe_ep,
-            d.local_experts,
+            d.local_slots or d.local_experts,
             d.latent,
             d.moe_inter,
             int(cfg.max_num_tokens),
             max(int(cfg.moe_max_num_tokens or 0), int(cfg.max_num_tokens) * d.dp_size),
             core.w["embed"].device,
             pusher_ctas=c["megamoe_pusher_ctas"],
+            adaptive_route_experts=(d.num_experts if has_adaptive else 0),
         )
         shared_gate_up_reserve = _shared_gate_up_reserve(core.role, megamoe_exchange_ctas(megamoe))
+    perfect_router = build_perfect_router_tables(
+        d.num_experts,
+        _MOE_TOP_K,
+        d.moe_ep,
+        d.moe_ep_rank,
+        max(int(cfg.max_num_tokens), 4096),
+        core.w["embed"].device,
+    )
     if c["moe_backend"] == "cutedsl":
         # The EP workspace holds up to max_num_tokens rows per rank. Dispatch sends NVFP4.
         # Combine sends BF16 by default and FP8 when use_low_precision_moe_combine is enabled.
@@ -1450,6 +1473,7 @@ def _build_runtime(core: Any) -> _Rt:
         draft=None,
         levers=core.levers,
         shared_gate_up_reserve=shared_gate_up_reserve,
+        perfect_router=perfect_router,
     )
 
 
@@ -2814,11 +2838,12 @@ def _moe_bucket_rows(rows: int) -> bool:
     return 0 < rows <= _MOE_ROUTE_MAX_M and rows not in _MOE_ROUTE_SKIP_M
 
 
-def _moe_bucket_route(L: _MoeW, logits: torch.Tensor, b, rows: int) -> None:
+def _moe_bucket_route(L: _MoeW, logits: torch.Tensor, b, rows: int, rt: _Rt) -> None:
     """The top-16 of the chunk's ``rows`` rows of logits into rows ``[0, rows)`` of bucket ``b``."""
+    pr = rt.perfect_router
     rubin_route_topk_out(
-        logits,
-        L.router_bias,
+        logits if pr is None else pr.logits[:rows],
+        L.router_bias if pr is None else pr.zero_bias,
         _MOE_SCALE,
         b.topk_idx[:rows],
         b.topk_weights[:rows, :_MOE_TOP_K],
@@ -2832,8 +2857,25 @@ def _moe_bucket_quantize(L: _MoeW, latent_in: torch.Tensor, b) -> None:
     )
 
 
-def _moe_bucket_launch(L: _MoeW, b, rows: int, rt: _Rt) -> torch.Tensor:
+def _moe_bucket_launch(
+    L: _MoeW,
+    b,
+    rows: int,
+    rt: _Rt,
+    *,
+    first: bool = True,
+    last: bool = True,
+    multi_chunk: bool = False,
+) -> torch.Tensor:
     """MegaMoE on bucket ``b`` as its two producers left it: ``[rows, latent]`` BF16."""
+    ak = adaptive_in_dispatch_kwargs(
+        L.layer_lb, b, rows, first=first, multi_chunk=multi_chunk
+    )
+    if L.layer_lb is not None and ak is None and rows > 0:
+        mapped = map_routes_fallback(
+            L.layer_lb, b.topk_idx[:rows].clone(), first=first, last=last
+        )
+        b.topk_idx[:rows].copy_(mapped, non_blocking=True)
     return rubin_megamoe_in_bucket(
         b,
         L.fc1_w,
@@ -2845,10 +2887,21 @@ def _moe_bucket_launch(L: _MoeW, b, rows: int, rt: _Rt) -> torch.Tensor:
         L.fc1_norm_const,
         rt.megamoe,
         rows,
+        ak,
     )
 
 
-def _moe_megamoe_chunk(L: _MoeW, logits, latent_in, chunk_max: int, rt: _Rt) -> torch.Tensor:
+def _moe_megamoe_chunk(
+    L: _MoeW,
+    logits,
+    latent_in,
+    chunk_max: int,
+    rt: _Rt,
+    *,
+    first: bool = True,
+    last: bool = True,
+    multi_chunk: bool = False,
+) -> torch.Tensor:
     """One chunk of this rank's rows through MegaMoE; with no rows it still launches.
 
     With rows (at most the routing kernel's ``_MOE_ROUTE_MAX_M``, and not a count of
@@ -2859,14 +2912,30 @@ def _moe_megamoe_chunk(L: _MoeW, logits, latent_in, chunk_max: int, rt: _Rt) -> 
     rows = latent_in.shape[0]
     if _moe_bucket_rows(rows):
         b = megamoe_bucket(rt.megamoe, chunk_max, rows)
-        _moe_bucket_route(L, logits, b, rows)
+        _moe_bucket_route(L, logits, b, rows, rt)
         _moe_bucket_quantize(L, latent_in, b)
-        return _moe_bucket_launch(L, b, rows, rt)
+        return _moe_bucket_launch(
+            L, b, rows, rt, first=first, last=last, multi_chunk=multi_chunk
+        )
+    b = megamoe_bucket(rt.megamoe, chunk_max, rows)
+    ak = adaptive_in_dispatch_kwargs(
+        L.layer_lb, b, rows, first=first, multi_chunk=multi_chunk
+    )
     if rows:
-        ids, weights = _moe_route(L, logits)
+        pr = rt.perfect_router
+        if pr is not None:
+            weights, ids = noaux_tc_op(
+                pr.logits[:rows], pr.zero_bias, _MOE_GROUPS, _MOE_GROUPS, _MOE_TOP_K, _MOE_SCALE
+            )
+        else:
+            ids, weights = _moe_route(L, logits)
+        if L.layer_lb is not None and ak is None:
+            ids = map_routes_fallback(L.layer_lb, ids, first=first, last=last)
         x4, sf = _moe_quantize(L, latent_in)
     else:
         ids = torch.empty(0, _MOE_TOP_K, dtype=torch.int32, device=latent_in.device)
+        if L.layer_lb is not None and ak is None:
+            L.layer_lb.update_local_statistic(ids, is_first_stage=first, is_last_stage=last)
         weights = torch.empty(0, _MOE_TOP_K, dtype=torch.float32, device=latent_in.device)
         x4 = torch.empty(0, latent_in.shape[1] // 2, dtype=torch.uint8, device=latent_in.device)
         sf = torch.empty(0, latent_in.shape[1] // _MOE_SF_VEC, dtype=torch.uint8, device=x4.device)
@@ -2885,6 +2954,7 @@ def _moe_megamoe_chunk(L: _MoeW, logits, latent_in, chunk_max: int, rt: _Rt) -> 
         rt.megamoe,
         chunk_max,
         rows,
+        ak,
     )
 
 
@@ -2907,16 +2977,30 @@ def _moe_megamoe(L: _MoeW, logits, latent_in, st: _Step, rt: _Rt) -> torch.Tenso
     chunks = max(1, -(-max(counts) // ws.chunk_tokens))
     if chunks == 1:
         return _moe_megamoe_chunk(L, logits[:rows], latent_in[:rows], max(counts), rt)
+    from tensorrt_llm._torch.moe import live_rows
+
     splits = [_moe_split(n, chunks) for n in counts]
     routed = latent_in.new_empty(rows, latent_in.shape[1])
     start = 0
-    for c in range(chunks):
-        n = splits[ws.ep_rank][c]
-        chunk_max = max(s[c] for s in splits)
-        part = slice(start, start + n)
-        # Copied out: the next chunk's launch overwrites the bucket's output.
-        routed[part].copy_(_moe_megamoe_chunk(L, logits[part], latent_in[part], chunk_max, rt))
-        start += n
+    with live_rows.part_of_the_forward():
+        for c in range(chunks):
+            n = splits[ws.ep_rank][c]
+            chunk_max = max(s[c] for s in splits)
+            part = slice(start, start + n)
+            # Copied out: the next chunk's launch overwrites the bucket's output.
+            routed[part].copy_(
+                _moe_megamoe_chunk(
+                    L,
+                    logits[part],
+                    latent_in[part],
+                    chunk_max,
+                    rt,
+                    first=(c == 0),
+                    last=(c == chunks - 1),
+                    multi_chunk=True,
+                )
+            )
+            start += n
     return routed
 
 
@@ -2967,7 +3051,7 @@ def _moe_dep_gen_streams(L: _MoeW, x: torch.Tensor, st: _Step, rt: _Rt, xf=None)
     logits = rubin_linear(xf, L.router, False)  # FP32, TF32 off (_moe_router_fp32)
     c.shared_fork.record()
     if b is not None:
-        _moe_bucket_route(L, logits[:rows], b, rows)
+        _moe_bucket_route(L, logits[:rows], b, rows, rt)
         c.latent_ready.wait()  # right before MegaMoE, the bucket's reader
         routed = _moe_bucket_launch(L, b, rows, rt)
     else:
@@ -4656,12 +4740,13 @@ def _check_build(model_config: ModelConfig) -> None:
     if eps is not None and eps != _K31["rms_norm_eps"]:
         raise ValueError(f"dsa_config.index_k_norm_eps {eps} is not {_K31['rms_norm_eps']}")
     m = model_config.mapping
+    admitted = (16, 32) if os.environ.get("R10_ENABLE_DEP32") == "1" else (_WORLD_SIZE,)
     layout = (m.world_size, m.tp_size, m.pp_size, m.cp_size, bool(m.enable_attention_dp))
-    if layout != (_WORLD_SIZE, _WORLD_SIZE, 1, _HELIX_CP, _ATTENTION_DP):
+    if m.world_size not in admitted or layout != (m.world_size, m.world_size, 1, _HELIX_CP, _ATTENTION_DP):
         raise ValueError(f"not {_LAYOUT}: {layout}")
-    if (m.moe_tp_size, m.moe_ep_size) != (_MOE_TP, _MOE_EP):
+    if (m.moe_tp_size, m.moe_ep_size) != (_MOE_TP, m.world_size):
         raise ValueError(
-            f"MoE TP x EP {m.moe_tp_size} x {m.moe_ep_size}, not {_MOE_TP} x {_MOE_EP}"
+            f"MoE TP x EP {m.moe_tp_size} x {m.moe_ep_size}, not {_MOE_TP} x {m.world_size}"
         )
     quant = model_config.quant_config
     if quant.quant_algo != _QUANT_ALGO:
@@ -4782,6 +4867,7 @@ class KimiK31ProNvfp4Sm107Dep16Core(DecoderModel):
         # The checkpoint processor's image limits, which the shell's load_weights reads.
         self.media_proc_cfg: dict | None = None
         self.w = _weights.declare(self.dims)
+        self.moe_eplb_backends, self._eplb_handles = register_adaptive_eplb_layers(self)
         # Made once, never during a capture.
         self.streams = _Streams(*(torch.cuda.Stream() for _ in _Streams._fields))
         max_seq_len = model_config.max_seq_len
@@ -4820,6 +4906,19 @@ class KimiK31ProNvfp4Sm107Dep16Core(DecoderModel):
                 f"loaded, largest image grid {self._vision.max_grid}"
             )
         _gvr_prefill_precompile(self.role)
+
+    def _serve_home_slots_if_needed(self) -> None:
+        """Rebuild runtime views at ``local_experts`` when ``balance='off'`` detaches replica slots."""
+        if not self._eplb_handles and (self.dims.local_slots or self.dims.local_experts) == self.dims.local_experts:
+            return
+        self._eplb_handles.clear()
+        self._adaptive_local_slots = self.dims.local_experts
+        self.dims = self.dims._replace(local_slots=self.dims.local_experts)
+        if self._prefill is not None:
+            self._layers = _layer_views(self)
+            self._rt = _build_runtime(self)
+            self._prefill = PrefillTarget(self)
+            self._decode = DecodeTarget(self)
 
     def _select_target(self, attn_metadata: AttentionMetadata) -> PrefillTarget | DecodeTarget:
         """Pick this step's target from ``num_contexts`` alone (constant per decode graph)."""

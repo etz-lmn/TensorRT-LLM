@@ -880,7 +880,10 @@ def _draft_schedule_mismatch(
 
 
 def _engine_settings_mismatch(
-    llm_args: TorchLlmArgs, targets: str = "the specialized targets"
+    llm_args: TorchLlmArgs,
+    targets: str = "the specialized targets",
+    *,
+    allow_adaptive_eplb: bool = False,
 ) -> Optional[str]:
     """Why the engine settings rule the sm_107 targets out, or None. ``targets`` names the targets
     the reason is about."""
@@ -892,7 +895,8 @@ def _engine_settings_mismatch(
         )
     if llm_args.torch_compile_config is not None:
         return f"{targets}' kernels are not torch ops: no torch_compile_config"
-    if llm_args.moe_config.load_balancer is not None:
+    lb = llm_args.moe_config.load_balancer
+    if lb is not None and not (allow_adaptive_eplb and getattr(lb, "mode", None) == "adaptive"):
         return f"{targets} have a static expert partition: no MoE load balancer"
     kv = llm_args.kv_cache_config
     if kv.use_kv_cache_manager_v2 is False:
@@ -923,9 +927,13 @@ def _engine_settings_mismatch(
     return None
 
 
-def _specialized_engine_mismatch(llm_args: TorchLlmArgs, spec_config) -> Optional[str]:
+def _specialized_engine_mismatch(
+    llm_args: TorchLlmArgs, spec_config, *, allow_adaptive_eplb: bool = False
+) -> Optional[str]:
     """Why the engine settings rule the specialized targets out, or None."""
-    return _draft_schedule_mismatch(spec_config) or _engine_settings_mismatch(llm_args)
+    return _draft_schedule_mismatch(spec_config) or _engine_settings_mismatch(
+        llm_args, allow_adaptive_eplb=allow_adaptive_eplb
+    )
 
 
 def _helix8_mismatch(llm_args: TorchLlmArgs) -> Optional[str]:
@@ -955,6 +963,8 @@ def _specialized_layout(mapping) -> Optional[str]:
         mapping.moe_tp_size,
         mapping.moe_ep_size,
     )
+    if os.environ.get("R10_ENABLE_DEP32") == "1" and facts == (32, 32, 1, False, True, 1, 32):
+        return "dep16"
     return next((name for name, want in _SPECIALIZED_LAYOUTS.items() if facts == want), None)
 
 
@@ -1007,7 +1017,12 @@ def _specialized_decision(
             None,
             f"{layout} requires MNNVL MoE collectives, got allreduce_strategy={llm_args.allreduce_strategy}",
         )
-    if (mismatch := _specialized_engine_mismatch(llm_args, spec_config)) is not None:
+    allow_adaptive = layout in ("dep16", "dep32") and role == "generation"
+    if (
+        mismatch := _specialized_engine_mismatch(
+            llm_args, spec_config, allow_adaptive_eplb=allow_adaptive
+        )
+    ) is not None:
         return None, mismatch
     if mapping.enable_attention_dp and llm_args.enable_lm_head_tp_in_adp:
         return None, _LM_HEAD_TP_IN_ADP

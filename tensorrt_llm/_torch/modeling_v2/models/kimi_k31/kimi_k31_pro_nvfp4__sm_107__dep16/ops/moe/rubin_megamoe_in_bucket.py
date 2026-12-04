@@ -75,12 +75,14 @@ class RubinMegamoeInBucket(OpWrapper):
         fc1_norm_const: torch.Tensor,
         ws: MegaMoeWorkspace,
         num_tokens: int,
+        adaptive_kwargs: dict | None = None,
     ) -> torch.Tensor:
         return _launch(
             ws,
             bucket,
             (fc1_w, fc1_s, fc2_w, fc2_s, fc31_alpha, fc2_alpha, fc1_norm_const),
             num_tokens,
+            adaptive_kwargs,
         )
 
     def reference(

@@ -330,7 +330,10 @@ def find_backends(
         layer = wanted.get(id(getattr(module, "layer_load_balancer", None)))
         if (
             layer is None
-            or not isinstance(module, MoEImplBase)
+            or not (
+                isinstance(module, MoEImplBase)
+                or getattr(module, "is_adaptive_eplb_backend", False)
+            )
             or not module.capabilities.supports_adaptive_eplb
         ):
             continue

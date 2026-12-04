@@ -112,6 +112,9 @@ class Dims(NamedTuple):
     # composite config has a vision config and the server is not text-only (``disable_mm_encoder``).
     # Both roles of this layout can run context steps.
     vision: bool = False
+    # Physical weight slots per rank when an adaptive MoE load balancer adds replica slots
+    # (0 means ``local_experts``, i.e. home slots only).
+    local_slots: int = 0
 
 
 @dataclass(frozen=True)
@@ -290,6 +293,28 @@ def _vision(core: Any) -> bool:
     return getattr(core, "vision_config", None) is not None and not text_only
 
 
+def _local_slots(core: Any, local_experts: int) -> int:
+    """Physical slots per rank: ``balancer.num_local_slots`` under active adaptive EPLB, else ``local_experts``."""
+    if getattr(core, "role", None) != "generation":
+        return local_experts
+    override = getattr(core, "_adaptive_local_slots", None)
+    if override is not None:
+        return int(override)
+    try:
+        from tensorrt_llm._torch.moe.fused_moe.moe_load_balancer import get_moe_load_balancer
+
+        lb = get_moe_load_balancer()
+        if (
+            lb is not None
+            and getattr(getattr(lb, "config", None), "mode", None) == "adaptive"
+            and getattr(lb.config, "balance", "on") != "off"
+        ):
+            return int(lb.num_local_slots)
+    except Exception:
+        pass
+    return local_experts
+
+
 def dims(core: Any) -> Dims:
     """Compute every per-rank width from the config, the engine's ``Mapping`` and ``core.role``.
 
@@ -301,7 +326,7 @@ def dims(core: Any) -> Dims:
     assert m.enable_attention_dp and m.cp_size == 1, "dep16 runs attention DP without CP"
     cfg = _text_config(mc.pretrained_config)
     levers = getattr(core, "levers", None)  # modeling.py's _Levers: the stacked rows' layout
-    return _dims(
+    base = _dims(
         cfg,
         mc.torch_dtype,
         role=core.role,
@@ -312,10 +337,12 @@ def dims(core: Any) -> Dims:
         helix_cp=1,
         helix_cp_rank=0,
         moe=m,
-    )._replace(
+    )
+    return base._replace(
         draft_context_kv_only=_draft_context_kv_only(mc, core.role),
         draft_q_a_kv_a_fused=bool(getattr(levers, "draft_q_a_kv_a_fused", False)),
         vision=_vision(core),
+        local_slots=_local_slots(core, base.local_experts),
     )
 
 
@@ -417,20 +444,31 @@ def read(
     return src[0]
 
 
-def _check_slots(name: str, param: torch.Tensor, sources: list) -> None:
+def _check_slots(name: str, param: torch.Tensor, sources: list, home_slots: int | None = None) -> None:
     """Check an indexed parameter's slots.
 
-    Every source indexes it, no slot is filled twice, and first-axis slots cover it whole.
+    Every source indexes it, no slot is filled twice, and first-axis slots cover it whole
+    (or cover its ``home_slots`` leading home-expert rows when replica slots trail).
     """
     indices = [index for _, index, _, _ in sources]
     if all(index is None for index in indices):
         assert len(sources) <= 1, f"{name}: {len(sources)} unindexed sources"
         return
     assert None not in indices, f"{name}: indexed and whole sources mixed"
+    if len(indices) == 1 and len(indices[0]) == 1 and isinstance(indices[0][0], slice):
+        sl = indices[0][0]
+        want = param.shape[0] if home_slots is None else home_slots
+        assert (sl.start, sl.stop, sl.step) == (0, want, None) and want <= param.shape[0], (
+            f"{name}: slice {sl} for home_slots={want}, shape={tuple(param.shape)}"
+        )
+        return
     assert len(set(indices)) == len(indices), f"{name}: a slot is filled twice"
     if all(len(ix) == 1 and isinstance(ix[0], int) for ix in indices):
         got = sorted(ix[0] for ix in indices)
-        assert got == list(range(param.shape[0])), f"{name}: slots {got[:4]}... of {param.shape[0]}"
+        want = param.shape[0] if (home_slots is None or param.shape[0] == home_slots) else home_slots
+        assert got == list(range(want)) and want <= param.shape[0], (
+            f"{name}: slots {got[:4]}... of {want} (shape {param.shape[0]})"
+        )
 
 
 def _declared(core: Any, rows: tuple[W, ...]) -> dict[str, tuple[tuple[int, ...], torch.dtype]]:
@@ -459,13 +497,18 @@ def fill_table(
     )
     declared = _declared(core, rows)
     consumed: set[str] = set()
+    d = core.dims
+    slots = d.local_slots or d.local_experts
     for name, sources in mf.items():
         param = params[name].data
         shape, dtype = declared[name]
         assert tuple(param.shape) == shape and param.dtype == dtype, (
             f"{name}: held as {tuple(param.shape)} {param.dtype}, declared {shape} {dtype}"
         )
-        _check_slots(name, param, sources)
+        is_slot_plane = slots > d.local_experts and shape and shape[0] == slots and "_moe_fc" in name
+        _check_slots(name, param, sources, d.local_experts if is_slot_plane else None)
+        if is_slot_plane and not getattr(param, "is_meta", False):
+            param[d.local_experts :].zero_()
         for ckpt_key, index, cut, transform in sources:
             dst = param if index is None else param[index]
             src = read(weights, ckpt_key, cut, transform, core, dst.device)
@@ -1412,9 +1455,12 @@ def _expert_scalars(*parts: tuple[str, str], every_expert: bool) -> Callable[[Di
     def build(d: Dims, i: int) -> list:
         if every_expert:
             experts = range(d.num_experts)
+            idx = None
         else:
             experts = range(d.expert_offset, d.expert_offset + d.local_experts)
-        return [(tuple(_expert_key(i, e, w, kind) for w, kind in parts for e in experts), None)]
+            slots = d.local_slots or d.local_experts
+            idx = (slice(0, d.local_experts),) if slots > d.local_experts else None
+        return [(tuple(_expert_key(i, e, w, kind) for w, kind in parts for e in experts), idx)]
 
     return build
 
@@ -1497,10 +1543,10 @@ def w2_rows(d: Dims) -> tuple[W, ...]:
             transform=_shared_expert_dn_s,
             layers=_expert_layers,
         ),
-        # Routed experts, NVFP4: this rank's EP window at its MoE TP slice.
+        # Routed experts, NVFP4: this rank's EP window at its MoE TP slice (plus trailing replica slots if any).
         _routed_expert_row(
             "moe_fc1_w",
-            lambda d: (d.local_experts, 2 * d.moe_inter, d.latent // 2),
+            lambda d: (d.local_slots or d.local_experts, 2 * d.moe_inter, d.latent // 2),
             torch.uint8,
             _expert_window(("w1", "weight"), ("w3", "weight")),
             _expert_fc1_rows,
@@ -1508,7 +1554,7 @@ def w2_rows(d: Dims) -> tuple[W, ...]:
         ),
         _routed_expert_row(
             "moe_fc1_s",
-            lambda d: (d.local_experts, 2 * d.moe_inter, d.latent // _EXPERT_NVFP4_BLOCK),
+            lambda d: (d.local_slots or d.local_experts, 2 * d.moe_inter, d.latent // _EXPERT_NVFP4_BLOCK),
             torch.uint8,
             _expert_window(("w1", "weight_scale"), ("w3", "weight_scale")),
             _expert_fc1_rows,
@@ -1516,14 +1562,14 @@ def w2_rows(d: Dims) -> tuple[W, ...]:
         ),
         _routed_expert_row(
             "moe_fc2_w",
-            lambda d: (d.local_experts, d.latent, d.moe_inter // 2),
+            lambda d: (d.local_slots or d.local_experts, d.latent, d.moe_inter // 2),
             torch.uint8,
             _expert_window(("w2", "weight")),
             _expert_fc2_cols(2),
         ),
         _routed_expert_row(
             "moe_fc2_s",
-            lambda d: (d.local_experts, d.latent, d.moe_inter // _EXPERT_NVFP4_BLOCK),
+            lambda d: (d.local_slots or d.local_experts, d.latent, d.moe_inter // _EXPERT_NVFP4_BLOCK),
             torch.uint8,
             _expert_window(("w2", "weight_scale")),
             _expert_fc2_cols(_EXPERT_NVFP4_BLOCK),
@@ -1545,7 +1591,7 @@ def w2_rows(d: Dims) -> tuple[W, ...]:
         ),
         _routed_expert_row(
             "moe_fc31_alpha",
-            lambda d: (d.local_experts,),
+            lambda d: (d.local_slots or d.local_experts,),
             torch.float32,
             _expert_scalars(
                 ("w1", "input_scale"),
@@ -1558,14 +1604,14 @@ def w2_rows(d: Dims) -> tuple[W, ...]:
         ),
         _routed_expert_row(
             "moe_fc2_alpha",
-            lambda d: (d.local_experts,),
+            lambda d: (d.local_slots or d.local_experts,),
             torch.float32,
             _expert_scalars(("w2", "input_scale"), ("w2", "weight_scale_2"), every_expert=False),
             transform=_expert_fc2_alpha,
         ),
         _routed_expert_row(
             "moe_fc1_norm_const",
-            lambda d: (d.local_experts,),
+            lambda d: (d.local_slots or d.local_experts,),
             torch.float32,
             _expert_scalars(("w2", "input_scale"), every_expert=False),
             transform=_expert_fc1_norm_const,
