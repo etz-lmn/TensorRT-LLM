@@ -82,11 +82,21 @@ class K31Dep16AdaptiveMoEBackend(nn.Module):
         self._handed_staging = False
         self._decode_tactic_source = "uninitialized"
 
-        for plane, _ in _SLOT_PLANE_ALIGNMENTS:
-            # Shared Parameter reference (registered after core.w so core.named_parameters()
-            # keeps only w.l{i}_moe_* while get_parameter(plane) resolves the same Parameter).
-            self.register_parameter(plane, core.w[f"l{global_layer_idx}_moe_{plane}"])
-        self.fc31_in_scale = core.w[f"l{global_layer_idx}_moe_fc31_in_scale"]
+    def get_parameter(self, target: str) -> nn.Parameter:
+        core = self._core_ref()
+        if core is None:
+            raise AttributeError(f"core was released before get_parameter({target!r})")
+        key = f"l{self.global_layer_idx}_moe_{target}"
+        if key not in core.w:
+            raise AttributeError(f"{type(self).__name__} has no parameter {target!r} ({key!r})")
+        return core.w[key]
+
+    @property
+    def fc31_in_scale(self) -> nn.Parameter:
+        core = self._core_ref()
+        if core is None:
+            raise AttributeError("core was released before fc31_in_scale")
+        return core.w[f"l{self.global_layer_idx}_moe_fc31_in_scale"]
 
     @property
     def slot_id_dtype(self) -> torch.dtype:
