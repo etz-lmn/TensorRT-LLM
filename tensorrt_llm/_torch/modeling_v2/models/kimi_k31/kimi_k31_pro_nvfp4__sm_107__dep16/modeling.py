@@ -710,6 +710,8 @@ class _Rt(NamedTuple):
     # exchange on graph steps (``_shared_gate_up_reserve``; 0: its full grid)
     shared_gate_up_reserve: int = 0
     perfect_router: Any = None
+    dp_size: int = _WORLD_SIZE
+    ep_rank: int = 0
 
 
 class _KdaW(NamedTuple):
@@ -969,18 +971,37 @@ def _build_step_args(
     pools: _DsaPools,
     *,
     decode: bool = False,
+    expected_dp_size: int = _WORLD_SIZE,
+    expected_ep_rank: int = 0,
 ) -> _Step:
     """Project the engine's metadata onto this step's ``_Step`` (the step contract).
 
     ``decode``: the decode target's call. It runs only when the step has no context rows, so it
-    states the two context counts as 0 instead of reading them. Attention DP16: the MoE runs over
+    states the two context counts as 0 instead of reading them. Attention DP: the MoE runs over
     every rank's row count, and this rank pads its rows to the largest. ``pools`` must be bound to
     the step's cache manager.
     """
     num_tokens = int(md.num_tokens)
-    counts = tuple(int(n) for n in md.all_rank_num_tokens)
-    admitted = (16, 32) if os.environ.get("R10_ENABLE_DEP32") == "1" else (_WORLD_SIZE,)
-    assert len(counts) in admitted and num_tokens <= max(counts), (num_tokens, counts)
+    raw_counts = getattr(md, "all_rank_num_tokens", None)
+    if raw_counts is None:
+        raise ValueError("all_rank_num_tokens is missing from attention metadata")
+    counts = tuple(int(n) for n in raw_counts)
+    if len(counts) != expected_dp_size:
+        raise ValueError(
+            f"all_rank_num_tokens length {len(counts)} does not match built group size {expected_dp_size}"
+        )
+    if not (0 <= expected_ep_rank < expected_dp_size):
+        raise ValueError(f"ep_rank {expected_ep_rank} outside [0, {expected_dp_size})")
+    if num_tokens < 0 or any(c < 0 for c in counts):
+        raise ValueError(f"negative token count in step metadata: num_tokens={num_tokens}, counts={counts}")
+    if counts[expected_ep_rank] != num_tokens:
+        raise ValueError(
+            f"all_rank_num_tokens[{expected_ep_rank}]={counts[expected_ep_rank]} != local num_tokens={num_tokens}"
+        )
+    if position_ids is None or int(position_ids.numel()) != num_tokens:
+        raise ValueError(
+            f"position_ids numel {None if position_ids is None else int(position_ids.numel())} != num_tokens {num_tokens}"
+        )
     num_contexts = 0 if decode else md.num_contexts
     num_ctx_tokens = 0 if decode else md.num_ctx_tokens
     num_generations = md.num_generations
@@ -1475,6 +1496,8 @@ def _build_runtime(core: Any) -> _Rt:
         levers=core.levers,
         shared_gate_up_reserve=shared_gate_up_reserve,
         perfect_router=perfect_router,
+        dp_size=int(d.dp_size),
+        ep_rank=int(d.moe_ep_rank),
     )
 
 
@@ -4741,14 +4764,35 @@ def _check_build(model_config: ModelConfig) -> None:
     if eps is not None and eps != _K31["rms_norm_eps"]:
         raise ValueError(f"dsa_config.index_k_norm_eps {eps} is not {_K31['rms_norm_eps']}")
     m = model_config.mapping
-    admitted = (16, 32) if os.environ.get("R10_ENABLE_DEP32") == "1" else (_WORLD_SIZE,)
-    layout = (m.world_size, m.tp_size, m.pp_size, m.cp_size, bool(m.enable_attention_dp))
-    if m.world_size not in admitted or layout != (m.world_size, m.world_size, 1, _HELIX_CP, _ATTENTION_DP):
-        raise ValueError(f"not {_LAYOUT}: {layout}")
+    role = _server_role()
+    admitted = (16, 32) if role == "generation" else (_WORLD_SIZE,)
+    layout = (
+        m.world_size,
+        m.tp_size,
+        m.pp_size,
+        m.cp_size,
+        bool(m.has_cp_helix()),
+        bool(m.enable_attention_dp),
+    )
+    if m.world_size not in admitted or layout != (
+        m.world_size,
+        m.world_size,
+        1,
+        _HELIX_CP,
+        False,
+        _ATTENTION_DP,
+    ):
+        raise ValueError(f"not dep16/dep32 ({role}): {layout}")
     if (m.moe_tp_size, m.moe_ep_size) != (_MOE_TP, m.world_size):
         raise ValueError(
             f"MoE TP x EP {m.moe_tp_size} x {m.moe_ep_size}, not {_MOE_TP} x {m.world_size}"
         )
+    if not (0 <= m.rank < m.world_size) or (m.tp_rank, m.moe_ep_rank) != (m.rank, m.rank):
+        raise ValueError(
+            f"rank metadata mismatch: rank={m.rank} tp_rank={m.tp_rank} moe_ep_rank={m.moe_ep_rank} world={m.world_size}"
+        )
+    if tuple(m.moe_ep_group) != tuple(range(m.world_size)):
+        raise ValueError(f"moe_ep_group {m.moe_ep_group} != range({m.world_size})")
     quant = model_config.quant_config
     if quant.quant_algo != _QUANT_ALGO:
         raise ValueError(f"checkpoint {quant.quant_algo}, not {_QUANT_ALGO}")
@@ -4959,7 +5003,14 @@ class PrefillTarget:
         """Run the layers over the step's rows: one mixer call per layer over every row."""
         rt, head = self._rt, self._head
         rt.dsa_pools.bind(attn_metadata.kv_cache_manager)
-        st = _build_step_args(attn_metadata, position_ids, spec_metadata, rt.dsa_pools)
+        st = _build_step_args(
+            attn_metadata,
+            position_ids,
+            spec_metadata,
+            rt.dsa_pools,
+            expected_dp_size=rt.dp_size,
+            expected_ep_rank=rt.ep_rank,
+        )
         h = (
             nn.functional.embedding(input_ids, head.embed)
             if inputs_embeds is None
@@ -5008,7 +5059,15 @@ class DecodeTarget:
         """Run the layers over the generation rows (one verify block per request with DFlash2)."""
         rt, head = self._rt, self._head
         rt.dsa_pools.bind(attn_metadata.kv_cache_manager)
-        st = _build_step_args(attn_metadata, position_ids, spec_metadata, rt.dsa_pools, decode=True)
+        st = _build_step_args(
+            attn_metadata,
+            position_ids,
+            spec_metadata,
+            rt.dsa_pools,
+            decode=True,
+            expected_dp_size=rt.dp_size,
+            expected_ep_rank=rt.ep_rank,
+        )
         h = (
             nn.functional.embedding(input_ids, head.embed)
             if inputs_embeds is None

@@ -140,6 +140,7 @@ _LANGUAGE_MODEL_PREFIX = "language_model."
 # The specialized targets' layouts, as (world_size, tp, cp, Helix, attention DP, moe_tp, moe_ep).
 _SPECIALIZED_LAYOUTS = {
     "dep16": (16, 16, 1, False, True, 1, 16),
+    "dep32": (32, 32, 1, False, True, 1, 32),
     "helix8": (8, 1, 8, True, False, 2, 4),
     "tep8": (8, 8, 1, False, False, 1, 8),
 }
@@ -161,6 +162,7 @@ _MAX_DRAFT_LEN = 7
 _SPECIALIZED = {
     ("dep16", "context"): ("CUTEDSL", _DRAFT_LENS),
     ("dep16", "generation"): ("MEGAMOE_CUTEDSL", _DRAFT_LENS),
+    ("dep32", "generation"): ("MEGAMOE_CUTEDSL", _DRAFT_LENS),
     ("helix8", "generation"): ("CUTEDSL_FC12", _DRAFT_LENS),
     ("tep8", "context"): ("CUTEDSL", _DRAFT_LENS),
     ("tep8", "generation"): ("CUTEDSL_FC12", _DRAFT_LENS),
@@ -949,7 +951,7 @@ def _helix8_mismatch(llm_args: TorchLlmArgs) -> Optional[str]:
 
 
 def _specialized_layout(mapping) -> Optional[str]:
-    """``dep16``, ``helix8`` or ``tep8``, or None."""
+    """``dep16``, ``dep32``, ``helix8`` or ``tep8``, or None."""
     if mapping.pp_size != 1:
         return None
     if mapping.has_cp_helix() and not getattr(mapping, "moe_tp_ep_user_specified", False):
@@ -963,8 +965,6 @@ def _specialized_layout(mapping) -> Optional[str]:
         mapping.moe_tp_size,
         mapping.moe_ep_size,
     )
-    if os.environ.get("R10_ENABLE_DEP32") == "1" and facts == (32, 32, 1, False, True, 1, 32):
-        return "dep16"
     return next((name for name, want in _SPECIALIZED_LAYOUTS.items() if facts == want), None)
 
 
@@ -994,8 +994,8 @@ def _specialized_decision(
     if layout is None:
         return None, (
             f"{_layout_facts(mapping)}: the specialized targets run dep16 (attention DP 16, "
-            "MoE EP 16), helix8 (Helix CP 8, MoE TP 2 x EP 4, set by the arguments) and tep8 "
-            "(TP 8, MoE EP 8)"
+            "MoE EP 16), dep32 (attention DP 32, MoE EP 32), helix8 (Helix CP 8, MoE TP 2 x EP 4, "
+            "set by the arguments) and tep8 (TP 8, MoE EP 8)"
         )
     role = server_role()
     if (layout, role) not in _SPECIALIZED:
@@ -1227,7 +1227,7 @@ def route(
     # targets off this function's returns of `from .<target>.modeling import <Class>` names.
     # fmt: off
     # isort: off
-    if nvfp4 == "dep16":
+    if nvfp4 in ("dep16", "dep32"):
         from .kimi_k31_pro_nvfp4__sm_107__dep16.modeling import ModelingV2KimiK31ProNvfp4Sm107Dep16
         return ModelingV2KimiK31ProNvfp4Sm107Dep16
     if nvfp4 == "helix8":

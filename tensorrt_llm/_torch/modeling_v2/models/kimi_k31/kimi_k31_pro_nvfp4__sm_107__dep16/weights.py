@@ -1252,12 +1252,17 @@ def _expert_check(d: Dims) -> None:
     if d.role not in _EXPERT_ROLES:
         problems.append(f"role {d.role!r}, not one of {_EXPERT_ROLES}")
     split = (d.moe_tp, d.moe_ep)
-    if split != _EXPERT_SPLIT:
-        problems.append(f"routed split (moe_tp, moe_ep) {split}, not {_EXPERT_SPLIT}")
+    allowed_splits = ((1, 16), (1, 32)) if d.role == "generation" else (_EXPERT_SPLIT,)
+    if split not in allowed_splits:
+        problems.append(f"routed split (moe_tp, moe_ep) {split}, not in {allowed_splits}")
+    if not (0 <= d.moe_ep_rank < d.moe_ep):
+        problems.append(f"moe_ep_rank {d.moe_ep_rank} outside [0, {d.moe_ep})")
     if d.local_experts * d.moe_ep != d.num_experts:
         problems.append(f"{d.local_experts} experts x EP{d.moe_ep} != {d.num_experts}")
     if d.expert_offset != d.moe_ep_rank * d.local_experts:
         problems.append(f"expert window starts at {d.expert_offset}, not EP rank x local")
+    if d.local_slots and d.local_slots < d.local_experts:
+        problems.append(f"local_slots {d.local_slots} < local_experts {d.local_experts}")
     if d.moe_inter % 64 or d.latent % 128:
         problems.append(f"routed widths {d.moe_inter} / {d.latent} need padding")
     if d.shared_inter * _SHARED_EXPERT_TP != _SHARED_EXPERT_INTER:
