@@ -979,12 +979,14 @@ def _sm107_dsv41_flash_problem_key(
     )
 
 
-def _sm107_kimi_k3_problem_key(world_size: int, bucket: int) -> Tuple:
+def _sm107_kimi_k3_problem_key(
+    world_size: int, bucket: int, num_experts_per_rank: Optional[int] = None
+) -> Tuple:
     return (
         107,
         world_size,
         16,
-        896 // world_size,
+        (896 // world_size) if num_experts_per_rank is None else int(num_experts_per_rank),
         3584,
         3072,
         6144,
@@ -1047,7 +1049,20 @@ def _sm107_genphase_shape_tactic(problem_key: Tuple) -> Optional[Tuple]:
     bucket = _sm107_tactic_bucket(problem_key[7]) if problem_key[0] == 107 else None
     if bucket is None:
         return None
-    return _SM107_GENPHASE_SHAPE_TACTICS.get(problem_key[:7] + (bucket,) + problem_key[8:])
+    normalized = problem_key[:7] + (bucket,) + problem_key[8:]
+    hit = _SM107_GENPHASE_SHAPE_TACTICS.get(normalized)
+    if (
+        hit is None
+        and len(normalized) >= 18
+        and normalized[1] > 0
+        and 896 % normalized[1] == 0
+        and normalized[3] > (896 // normalized[1])
+        and normalized == _sm107_kimi_k3_problem_key(normalized[1], bucket, normalized[3])
+    ):
+        # Match Kimi K3.1 Pro's tuned VR200 decode tactics when adaptive EPLB adds replica slots
+        # (e.g. 64 local slots at EP16 vs 56 home experts).
+        hit = _SM107_GENPHASE_SHAPE_TACTICS.get(_sm107_kimi_k3_problem_key(normalized[1], bucket))
+    return hit
 
 
 def _sm107_use_in_kernel_fc2_reduce(
