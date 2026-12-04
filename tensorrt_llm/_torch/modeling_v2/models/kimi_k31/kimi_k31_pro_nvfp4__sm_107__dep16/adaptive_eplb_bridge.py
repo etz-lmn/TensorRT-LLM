@@ -18,7 +18,8 @@ import pynvml
 import torch
 from torch import nn
 
-from tensorrt_llm._utils import get_device_uuid, get_sm_version
+from tensorrt_llm._torch.utils import get_device_uuid
+from tensorrt_llm._utils import get_sm_version
 from tensorrt_llm.logger import logger
 
 from .kernels.moe.rubin_megamoe import (
